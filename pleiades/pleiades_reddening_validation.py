@@ -4,7 +4,8 @@
 #   the cluster's small star-to-star (differential) reddening once the temperature sequence
 #   is removed. Attribute PC1 to temperature and dust with Shapley values (SHAP). Measure the
 #   cluster's uniform reddening with an SVD of isochrone residuals and test how much shared dust
-#   that SVD needs to recover the reddening direction.
+#   that SVD needs to recover the reddening direction. Compare an unsupervised (HDBSCAN) and a
+#   supervised (random forest) membership model, each tuned, on one held-out test set.
 # Data supplied by Brandner et al. (2023, VizieR J/A+A/677/A162), Gaia DR3 (with its 2MASS
 #   and AllWISE cross-matches and GSP-Phot parameters), the Edenhofer et al. (2024) 3D dust
 #   map and PARSEC isochrones.
@@ -26,8 +27,11 @@ from scipy.spatial import cKDTree
 from statsmodels.nonparametric.smoothers_lowess import lowess
 
 from sklearn.cluster import HDBSCAN
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.model_selection import KFold, cross_val_score
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import (cohen_kappa_score, confusion_matrix, f1_score, precision_score, recall_score,
+                             roc_auc_score, roc_curve)
+from sklearn.model_selection import (GridSearchCV, KFold, ParameterGrid, StratifiedKFold, cross_val_predict,
+                                     cross_val_score, train_test_split)
 from sklearn.preprocessing import StandardScaler
 import shap
 
@@ -97,6 +101,13 @@ hdbscan_min_samples = 10
 membership_zoom_pct = 1.0       # % , figure zooms to the Brandner members' 1-99 percentile proper motions
 membership_zoom_pad = 1.0       # padding on each side, as a fraction of that range
 
+# Membership comparison: HDBSCAN (unsupervised) vs random forest (supervised), same inputs
+member_features = ["pmra", "pmdec", "parallax"]
+member_test_frac = 0.30         # held-out share of the pool (stratified), scored once at the end
+hdbscan_grid = {"min_cluster_size": [25, 50, 100, 200], "min_samples": [5, 10, 20]}
+member_rf_grid = {"n_estimators": [100, 300], "max_depth": [None, 10, 5], "min_samples_leaf": [1, 3, 10],
+                  "class_weight": [None, "balanced"]}
+
 # Differential reddening (sequence subtraction)
 lowess_frac = 0.3               # fraction of stars in each LOWESS window
 outlier_nsigma = 3.0
@@ -123,7 +134,8 @@ n_permutations_inject = 500     # shuffles per injection realisation (kept small
 n_bootstrap = 1000
 
 # Shapley analysis (SHAP)
-shap_n_trees = 300              # random-forest size
+shap_n_trees = 300              # random-forest size (default, before tuning)
+pc1_rf_grid = {"n_estimators": [100, 300], "max_depth": [None, 10, 5], "min_samples_leaf": [1, 3, 10]}
 shap_min_r2 = 0.10              # below this cross-validated R^2 a model has no skill: SHAP not interpreted
 cv_folds = 5
 
@@ -234,6 +246,8 @@ COLOURS = {
     "reference": "0.55",
     "outlier": "#d7301f",
     "observed": "#c2185b",
+    "hdbscan": "#08519c",
+    "forest": "#e08214",
 }
 
 # PARSEC (CMD) column patterns
@@ -551,34 +565,110 @@ S_ir = cone[cone["in_S_ir"]].reset_index(drop=True)
 # Score against Brandner: Brandner removed binaries, so mined members Brandner lacks are
 #   checked against binary indicators (RUWE, non_single_star) rather than counted as errors.
 # Output: set M (mined members), used to check that the results hold beyond Brandner's list.
+# Comparison: HDBSCAN vs a random-forest classifier on the same task (member or field) and inputs,
+#   scored once on a held-out, stratified test set. HDBSCAN is unsupervised: it is fitted to the
+#   whole pool without labels, and the training labels only choose its parameters (F1). The random
+#   forest is supervised: it learns from the training labels, tuned by cross-validated F1 (GridSearchCV).
+#   Members are ~15% of the pool, so precision, recall, F1, Kappa and AUC are reported, not accuracy alone.
+# M keeps the default HDBSCAN parameters: its job is to include the binaries Brandner removed (high
+#   recall). F (forest members, out-of-fold predictions) is the high-precision set for the same check.
 
-def hdbscan_members(df):
-    X = StandardScaler().fit_transform(df[["pmra", "pmdec", "parallax"]].to_numpy(float))
-    labels = HDBSCAN(min_cluster_size=hdbscan_min_cluster, min_samples=hdbscan_min_samples, copy=True).fit_predict(X)
+def hdbscan_members(df, min_cluster_size=None, min_samples=None):
+    # Cluster mask, membership score (HDBSCAN probability inside the cluster, 0 outside), number of groups
+    X = StandardScaler().fit_transform(df[member_features].to_numpy(float))
+    hdb = HDBSCAN(min_cluster_size=min_cluster_size or hdbscan_min_cluster,
+                  min_samples=min_samples or hdbscan_min_samples, copy=True).fit(X)
+    labels = hdb.labels_
     ids = np.unique(labels[labels >= 0])
     if ids.size == 0:
         raise RuntimeError("HDBSCAN found no cluster; lower hdbscan_min_cluster.")
-    astro = df[["pmra", "pmdec", "parallax"]].to_numpy(float)
+    astro = df[member_features].to_numpy(float)
     gap = [np.linalg.norm(astro[labels == i].mean(axis=0) - np.array(literature["pm_plx"])) for i in ids]
-    return labels == ids[int(np.argmin(gap))], ids.size
+    inside = labels == ids[int(np.argmin(gap))]
+    return inside, np.where(inside, hdb.probabilities_, 0.0), ids.size
+
+
+def classification_metrics(y, pred, score):
+    # Test-set metrics for one membership model (member = positive class)
+    tn, fp_, fn_, tp_ = confusion_matrix(y, pred, labels=[False, True]).ravel()
+    return {"tn": int(tn), "fp": int(fp_), "fn": int(fn_), "tp": int(tp_),
+            "precision": float(precision_score(y, pred, zero_division=0)),
+            "recall": float(recall_score(y, pred, zero_division=0)), "f1": float(f1_score(y, pred, zero_division=0)),
+            "kappa": float(cohen_kappa_score(y, pred)), "auc": float(roc_auc_score(y, score)),
+            "accuracy": float(np.mean(y == pred))}
 
 
 print('\nMembership Mining:')
 pool = cone[cone["in_astrometry"]].reset_index(drop=True)
-mined, n_groups = hdbscan_members(pool)
+mined, _, n_groups = hdbscan_members(pool)
 truth = pool["in_brandner"].to_numpy()
+pool["binary_flag"] = (pool["ruwe"] > ruwe_max) | (pool["non_single_star"].fillna(0) > 0)
 tp, fp, fn = int(np.sum(mined & truth)), int(np.sum(mined & ~truth)), int(np.sum(~mined & truth))
 extra = mined & ~truth
 memb = {"n_pool": len(pool), "n_groups": int(n_groups), "n_mined": int(mined.sum()),
         "tp": tp, "fp": fp, "fn": fn, "precision": tp / max(tp + fp, 1), "recall": tp / max(tp + fn, 1),
-        "extra_binary_flag": int(np.sum(extra & ((pool["ruwe"] > ruwe_max)
-                                                 | (pool["non_single_star"].fillna(0) > 0))))}
+        "extra_binary_flag": int(np.sum(extra & pool["binary_flag"]))}
 memb["f1"] = 2 * memb["precision"] * memb["recall"] / max(memb["precision"] + memb["recall"], 1e-12)
 pool["mined"] = mined
 M = pool[mined].reset_index(drop=True)
 print('HDBSCAN: %d groups in %d sources; cluster has %d members' % (n_groups, len(pool), mined.sum()))
 print('    vs Brandner: precision %.3f, recall %.3f, F1 %.3f; %d of %d extra members carry a binary flag'
       % (memb["precision"], memb["recall"], memb["f1"], memb["extra_binary_flag"], int(extra.sum())))
+
+# Held-out test set (stratified: same member share in both parts)
+Xm = pool[member_features].to_numpy(float)
+idx_train, idx_test = train_test_split(np.arange(len(pool)), test_size=member_test_frac, stratify=truth,
+                                       random_state=rng_seed)
+y_train, y_test = truth[idx_train], truth[idx_test]
+cv_strat = StratifiedKFold(cv_folds, shuffle=True, random_state=rng_seed)
+print('Comparison: %d training / %d test sources (%.1f%% members)' % (len(idx_train), len(idx_test), 100 * truth.mean()))
+
+# Tuning rounds. HDBSCAN: every grid point, scored by F1 on the training labels.
+# Random forest: round 0 is the default forest, then GridSearchCV (cross-validated F1 on the training set).
+tune_rows = []
+for params in ParameterGrid(hdbscan_grid):
+    inside, _, _ = hdbscan_members(pool, params["min_cluster_size"], params["min_samples"])
+    tune_rows.append({"model": "HDBSCAN", "params": params, "train_f1": float(f1_score(y_train, inside[idx_train])),
+                      "default": params == {"min_cluster_size": hdbscan_min_cluster, "min_samples": hdbscan_min_samples}})
+hdb_rows = [r for r in tune_rows if r["model"] == "HDBSCAN"]
+hdb_best = max(hdb_rows, key=lambda r: r["train_f1"])["params"]
+rf_default = RandomForestClassifier(n_estimators=shap_n_trees, random_state=rng_seed, n_jobs=-1)
+tune_rows.append({"model": "Random forest", "params": {"n_estimators": shap_n_trees}, "default": True,
+                  "train_f1": float(cross_val_score(rf_default, Xm[idx_train], y_train, cv=cv_strat, scoring="f1").mean())})
+rf_search = GridSearchCV(RandomForestClassifier(random_state=rng_seed, n_jobs=1), member_rf_grid, scoring="f1",
+                         cv=cv_strat, n_jobs=-1).fit(Xm[idx_train], y_train)
+for params, score in zip(rf_search.cv_results_["params"], rf_search.cv_results_["mean_test_score"]):
+    tune_rows.append({"model": "Random forest", "params": params, "train_f1": float(score), "default": False})
+rf_member = rf_search.best_estimator_
+member_tuning = pd.DataFrame(tune_rows)
+member_tuning.to_csv(out_dir / "membership_tuning.csv", index=False)
+for model, best in (("HDBSCAN", hdb_best), ("Random forest", rf_search.best_params_)):
+    rows = member_tuning[member_tuning["model"] == model]
+    print('    %-13s default F1 %.3f -> tuned F1 %.3f over %d settings; best %s'
+          % (model, rows.loc[rows["default"], "train_f1"].iloc[0], rows["train_f1"].max(), len(rows), best))
+
+# Test-set scores (scored once, after tuning)
+hdb_mask, hdb_score, _ = hdbscan_members(pool, hdb_best["min_cluster_size"], hdb_best["min_samples"])
+rf_prob = rf_member.predict_proba(Xm[idx_test])[:, 1]
+member_scores = {"HDBSCAN": (hdb_mask[idx_test], hdb_score[idx_test]),
+                 "Random forest": (rf_prob >= 0.5, rf_prob)}
+member_cmp = {}
+for model, (pred, score) in member_scores.items():
+    member_cmp[model] = classification_metrics(y_test, pred, score)
+    member_cmp[model]["fp_binary_flag"] = int(np.sum(pred & ~y_test & pool["binary_flag"].to_numpy()[idx_test]))
+    member_cmp[model]["roc"] = roc_curve(y_test, score)
+    m = member_cmp[model]
+    print('    %-13s test: precision %.3f, recall %.3f, F1 %.3f, Kappa %.3f, AUC %.3f (TP %d, FP %d, FN %d; '
+          '%d FP carry a binary flag)' % (model, m["precision"], m["recall"], m["f1"], m["kappa"], m["auc"],
+                                          m["tp"], m["fp"], m["fn"], m["fp_binary_flag"]))
+pd.DataFrame({k: {c: v for c, v in d.items() if c != "roc"} for k, d in member_cmp.items()}).T.to_csv(
+    out_dir / "membership_comparison.csv")
+
+# Forest members for every source from out-of-fold predictions (each star predicted by a forest that
+# did not train on it): the high-precision member set F
+rf_oof = RandomForestClassifier(**rf_search.best_params_, random_state=rng_seed, n_jobs=-1)
+pool["rf_member"] = cross_val_predict(rf_oof, Xm, truth, cv=cv_strat)
+F = pool[pool["rf_member"]].reset_index(drop=True)
 
 
 ### PARSEC ISOCHRONE
@@ -725,7 +815,7 @@ print('PC1 angle to theory = %.3f deg (cos %.6f, L2 %.4f, Linf %.4f)'
       % (mc_cmp["angle_deg"], mc_cmp["cosine"], mc_cmp["L2"], mc_cmp["Linf"]))
 print('    variances %s (original: 1.452, 6.501e-3, ~0)' % np.array2string(mc["var"], precision=6))
 print('    PCs (columns of V): %s' % "; ".join(np.array2string(mc["V"][:, i], precision=3) for i in range(3)))
-for df in (S, S_ir, M):
+for df in (S, S_ir, M, F):
     sc = pc_scores(df, mc)
     df["t"], df["t2"] = sc[:, 0], sc[:, 1]
 
@@ -1178,11 +1268,18 @@ for name, r in svd_runs.items():
 # Colour models: which colours carry temperature (raw colours), and which carry dust (raw
 #   colours, then sequence-subtracted colours). A model whose cross-validated R^2 is below
 #   shap_min_r2 has no skill: its R^2 is reported, its Shapley values are not interpreted.
+# Tuning: the PC1 forest is tuned (GridSearchCV, cross-validated R^2) before SHAP explains it; the
+#   default forest is round 0. The tuned score is slightly optimistic (chosen on the same folds).
+# SHAP is not a third model to rank: it explains a trained one. Its checks are additivity (values
+#   sum to each prediction), dust vs the noise control, the skill gate, and agreement in sign with
+#   the partial correlation of PC1 and dust.
+# Membership model: SHAP on the tuned membership forest (test set) ranks the three astrometric inputs.
 
-def shap_forest(X, y, names):
+def shap_forest(X, y, names, params=None):
     # Random forest, its cross-validated R^2, and exact TreeSHAP values (if the model has skill)
     cv = KFold(cv_folds, shuffle=True, random_state=rng_seed)
-    rf = RandomForestRegressor(n_estimators=shap_n_trees, min_samples_leaf=3, random_state=rng_seed, n_jobs=-1)
+    params = params or {"n_estimators": shap_n_trees, "min_samples_leaf": 3}
+    rf = RandomForestRegressor(**params, random_state=rng_seed, n_jobs=-1)
     r2 = cross_val_score(rf, X, y, cv=cv, scoring="r2")
     out = {"n": int(len(y)), "cv_r2": float(r2.mean()), "cv_r2_std": float(r2.std()),
            "skill": bool(r2.mean() >= shap_min_r2)}
@@ -1205,7 +1302,21 @@ rng_shap = np.random.default_rng(rng_seed + 17)
 m8 = finite_rows(S["t"], S["teff"], S["dust"])
 names8 = ["log10 Teff", "dust", "noise (control)"]
 X8 = np.column_stack([np.log10(S.loc[m8, "teff"]), S.loc[m8, "dust"], rng_shap.normal(size=m8.sum())])
-shap_pc1, expl_pc1, rf_pc1 = shap_forest(X8, S.loc[m8, "t"].to_numpy(float), names8)
+y8 = S.loc[m8, "t"].to_numpy(float)
+kf = KFold(cv_folds, shuffle=True, random_state=rng_seed)
+pc1_search = GridSearchCV(RandomForestRegressor(random_state=rng_seed, n_jobs=1), pc1_rf_grid, scoring="r2",
+                          cv=kf, n_jobs=-1).fit(X8, y8)
+pc1_default_r2 = float(cross_val_score(RandomForestRegressor(n_estimators=shap_n_trees, min_samples_leaf=3,
+                                                             random_state=rng_seed, n_jobs=-1),
+                                       X8, y8, cv=kf, scoring="r2").mean())
+pc1_tuning = pd.DataFrame([{"params": {"n_estimators": shap_n_trees, "min_samples_leaf": 3}, "cv_r2": pc1_default_r2,
+                            "default": True}]
+                          + [{"params": p_, "cv_r2": float(r_), "default": False}
+                             for p_, r_ in zip(pc1_search.cv_results_["params"], pc1_search.cv_results_["mean_test_score"])])
+pc1_tuning.to_csv(out_dir / "pc1_forest_tuning.csv", index=False)
+print('PC1 forest tuning: default CV R^2 %.4f -> tuned %.4f over %d settings; best %s'
+      % (pc1_default_r2, pc1_search.best_score_, len(pc1_tuning) - 1, pc1_search.best_params_))
+shap_pc1, expl_pc1, rf_pc1 = shap_forest(X8, y8, names8, pc1_search.best_params_)
 if rf_pc1 is None:
     print('PC1 model: CV R^2 = %.3f (no skill)' % shap_pc1["cv_r2"])
 else:
@@ -1217,6 +1328,12 @@ else:
     print('    variance share: %s' % ", ".join(f"{k} {100 * v:.2f}%" for k, v in shap_pc1["share_variance"].items()))
     print('    mean |SHAP| share: %s' % ", ".join(f"{k} {100 * v:.1f}%" for k, v in shap_pc1["share_mean_abs"].items()))
     print('    -> dust %s the noise control' % ("beats" if shap_pc1["dust_beats_noise"] else "does not clearly beat"))
+    shap_pc1["dust_noise_ratio"] = shap_pc1["mean_abs_shap"]["dust"] / max(shap_pc1["mean_abs_shap"]["noise (control)"], 1e-12)
+    shap_pc1["rho_dust_shap"] = float(stats.spearmanr(expl_pc1.data[:, 1], expl_pc1.values[:, 1])[0])
+    print('    checks: additivity max error %.1e; dust / noise mean |SHAP| %.1f; rho(dust, dust SHAP) %+.3f '
+          '(partial rho dust | Teff %+.3f: %s sign)'
+          % (shap_pc1["additivity_max_error"], shap_pc1["dust_noise_ratio"], shap_pc1["rho_dust_shap"],
+             attr["partial_dust"], "same" if np.sign(shap_pc1["rho_dust_shap"]) == np.sign(attr["partial_dust"]) else "opposite"))
     pd.DataFrame(np.column_stack([S.loc[m8, "source_id"], expl_pc1.values]),
                  columns=["source_id"] + [f"shap_{n}" for n in names8]).to_csv(out_dir / "shap_pc1_per_star.csv", index=False)
 
@@ -1232,6 +1349,15 @@ for key, X, y, label in [("teff_raw", seq["X"], S_ir["teff"].to_numpy(float), "T
     print('%-40s CV R^2 = %+.3f +/- %.3f%s' % (label, out["cv_r2"], out["cv_r2_std"],
                                               f"; top colour {top}" if top else "  (no skill: SHAP not interpreted)"))
 
+# Membership forest: which astrometric input decides membership (SHAP for the member class, test set)
+expl_memb = shap.TreeExplainer(rf_member)(pd.DataFrame(Xm[idx_test], columns=member_features))
+if expl_memb.values.ndim == 3:
+    expl_memb = expl_memb[:, :, 1]
+memb_share = np.abs(expl_memb.values).mean(axis=0)
+memb_share = dict(zip(member_features, memb_share / memb_share.sum()))
+print('Membership forest: mean |SHAP| share %s'
+      % ", ".join(f"{k} {100 * v:.1f}%" for k, v in sorted(memb_share.items(), key=lambda kv: -kv[1])))
+
 
 ### VALIDATION
 # Uniform dust: add the same A0 to every Brandner member (per-star law) and redo the mean-centered PCA:
@@ -1241,7 +1367,8 @@ for key, X, y, label in [("teff_raw", seq["X"], S_ir["teff"].to_numpy(float), "T
 # Uniform-dust injection for the SVD: add a known uniform A0 to the real stars (keeping their real
 #   isochrone mismatch) and rerun the SVD: how much shared dust does it need to find the direction?
 # Bootstrap: resample the stars ~1000 times for 68 / 95% intervals.
-# Robustness: repeat the attribution on the mined members M (binaries included).
+# Robustness: repeat the attribution on the mined members M (high recall, binaries included) and on
+#   the forest members F (high precision): does the choice of member set change the answer?
 
 def smooth_field(xy, k, rng):
     # Patchy field: white noise averaged over each star's k nearest neighbours, unit rms
@@ -1368,18 +1495,20 @@ if run_validation:
               % (k, b["median"], *b["68"], *b["95"]))
     pd.DataFrame(boot).to_csv(out_dir / "validation_bootstrap.csv", index=False)
 
-    # Robustness on the mined members
-    mM = finite_rows(M["t"], M["teff"], M["dust"])
-    val["mined"] = {"n": int(mM.sum()),
-                    "rho_teff": float(stats.spearmanr(M.loc[mM, "t"], M.loc[mM, "teff"])[0]),
-                    "rho_dust": float(stats.spearmanr(M.loc[mM, "t"], M.loc[mM, "dust"])[0])}
-    print('Mined members (%d, binaries included): rho(PC1, Teff) = %+.3f, rho(PC1, dust) = %+.3f '
-          '(Brandner: %+.3f, %+.3f)' % (val["mined"]["n"], val["mined"]["rho_teff"], val["mined"]["rho_dust"],
-                                        attr["rho_teff"], attr["rho_dust"]))
+    # Robustness on the mined (high-recall) and forest (high-precision) member sets
+    for key, df_m, label in (("mined", M, "Mined members (HDBSCAN, high recall)"),
+                             ("forest", F, "Forest members (high precision)")):
+        mk = finite_rows(df_m["t"], df_m["teff"], df_m["dust"])
+        val[key] = {"n": int(mk.sum()),
+                    "rho_teff": float(stats.spearmanr(df_m.loc[mk, "t"], df_m.loc[mk, "teff"])[0]),
+                    "rho_dust": float(stats.spearmanr(df_m.loc[mk, "t"], df_m.loc[mk, "dust"])[0])}
+        print('%s, %d stars: rho(PC1, Teff) = %+.3f, rho(PC1, dust) = %+.3f (Brandner: %+.3f, %+.3f)'
+              % (label, val[key]["n"], val[key]["rho_teff"], val[key]["rho_dust"], attr["rho_teff"], attr["rho_dust"]))
 
 
 ### FIGURES
-# Membership in proper-motion space; Gaia and 2MASS CMDs with the isochrone (A0 = 0, literature
+# Membership in proper-motion space; HDBSCAN vs random forest (ROC curves and test-set confusion
+# matrices) with SHAP for the membership forest; Gaia and 2MASS CMDs with the isochrone (A0 = 0, literature
 # A0 and SVD A0) and a reddening vector; the CMD coloured by PC1 score; PC1 against Teff and dust;
 # the null-test distribution; differential reddening on the sky with the dust map; SHAP
 # (beeswarm, dependence, colours); injection-recovery; the SVD reddening direction; and an
@@ -1390,7 +1519,8 @@ plt.rcParams.update({"font.size": 11, "axes.titlesize": 12, "legend.fontsize": 1
 
 
 def save_figure(fig, name):
-    fig.savefig(fig_dir / name, dpi=160, bbox_inches="tight")
+    fig.savefig(fig_dir / name, dpi=300, bbox_inches="tight")
+    fig.savefig(fig_dir / Path(name).with_suffix(".pdf"), dpi=600, bbox_inches="tight")    # vector copy
     plt.close(fig)
 
 
@@ -1420,6 +1550,33 @@ ax.set_xlabel("pmRA [mas/yr]"); ax.set_ylabel("pmDec [mas/yr]")
 ax.set_title(f"Membership mining (precision {memb['precision']:.2f}, recall {memb['recall']:.2f})")
 legend_below(ax, ncol=3, offset=-0.12)
 save_figure(fig, "membership.png")
+
+# Membership comparison: ROC curves and test-set confusion matrices for the two tuned models
+fig, axes = plt.subplots(1, 3, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1.2, 1, 1]})
+member_style = {"HDBSCAN": C["hdbscan"], "Random forest": C["forest"]}
+for model, m in member_cmp.items():
+    fpr, tpr, _ = m["roc"]
+    axes[0].plot(fpr, tpr, color=member_style[model], lw=2, label=f"{model} (AUC {m['auc']:.3f})")
+axes[0].plot([0, 1], [0, 1], "--", color=C["reference"], lw=1, label="Chance")
+axes[0].set_xlabel("False-positive rate"); axes[0].set_ylabel("True-positive rate (recall)")
+axes[0].set_title("ROC curves, test set")
+legend_below(axes[0], offset=-0.17)
+for ax, (model, m) in zip(axes[1:], member_cmp.items()):
+    cm = np.array([[m["tn"], m["fp"]], [m["fn"], m["tp"]]])
+    ax.imshow(cm, cmap="Blues")
+    for (i, j), n in np.ndenumerate(cm):
+        ax.text(j, i, f"{n:d}", ha="center", va="center", fontsize=13, color="white" if n > cm.max() / 2 else "black")
+    ax.set_xticks([0, 1]); ax.set_xticklabels(["Field", "Member"]); ax.set_yticks([0, 1]); ax.set_yticklabels(["Field", "Member"])
+    ax.set_xlabel("Predicted"); ax.set_ylabel("Brandner label")
+    ax.set_title(f"{model}\nprecision {m['precision']:.2f}, recall {m['recall']:.2f}, Kappa {m['kappa']:.2f}")
+fig.tight_layout(w_pad=3)
+save_figure(fig, "membership_comparison.png")
+
+# SHAP for the membership forest: which astrometric input decides membership
+plt.figure()
+shap.plots.beeswarm(expl_memb, show=False, color_bar_label="Feature value")
+plt.title("SHAP: contributions to each source's member probability")
+save_figure(plt.gcf(), "shap_membership.png")
 
 # Colour-magnitude diagrams: Gaia and 2MASS, with the isochrone at A0 = 0, at the literature A0
 # and at the SVD A0 (FGK stars), and the direction a star moves for the given A0
@@ -1658,7 +1815,9 @@ fig3d.write_html(fig_dir / "colour_space_3d.html", include_plotlyjs="cdn")
 S_ir.to_csv(out_dir / "differential_A0_per_star.csv", index=False)
 S[["source_id", "ra", "dec", "G", "BP", "RP", "MG", "teff", "dust", "t", "t2"]].to_csv(
     out_dir / "pc1_scores_per_star.csv", index=False)
-pool[["source_id", "pmra", "pmdec", "parallax", "ruwe", "in_brandner", "mined"]].to_csv(
+pool["hdbscan_tuned"], pool["test_set"] = hdb_mask, np.isin(np.arange(len(pool)), idx_test)
+pool[["source_id", "pmra", "pmdec", "parallax", "ruwe", "binary_flag", "in_brandner", "mined", "hdbscan_tuned",
+      "rf_member", "test_set"]].to_csv(
     out_dir / "membership.csv", index=False)
 
 
@@ -1703,6 +1862,15 @@ add_line(summary, "mined members", memb["n_mined"])
 add_line(summary, "precision / recall vs Brandner", f"{fmt(memb['precision'])} / {fmt(memb['recall'])}")
 add_line(summary, "extra members with a binary flag", f"{memb['extra_binary_flag']} of {memb['fp']}")
 
+add_heading(summary, "Membership: HDBSCAN vs random forest (test set)")
+for model, m in member_cmp.items():
+    add_line(summary, f"{model} precision / recall / F1", f"{fmt(m['precision'])} / {fmt(m['recall'])} / {fmt(m['f1'])}")
+    add_line(summary, "  Kappa / AUC", f"{fmt(m['kappa'])} / {fmt(m['auc'])}")
+    add_line(summary, "  false positives with a binary flag", f"{m['fp_binary_flag']} of {m['fp']}")
+add_line(summary, "HDBSCAN tuned parameters", ", ".join(f"{k} = {v}" for k, v in hdb_best.items()))
+add_line(summary, "forest tuned parameters", ", ".join(f"{k} = {v}" for k, v in rf_search.best_params_.items()))
+add_line(summary, "top membership input (SHAP)", max(memb_share, key=memb_share.get))
+
 add_heading(summary, "Mean-centered PCA")
 add_line(summary, "PC1 angle to reddening vector", fmt(mc_cmp["angle_deg"]), "deg")
 add_line(summary, "  bootstrap 68%", boot68("mc_angle_deg", ".3f"), "deg")
@@ -1717,7 +1885,8 @@ if rf_pc1 is not None:
     for name in names8:
         add_line(summary, f"SHAP variance share: {name}", fmt(100 * shap_pc1["share_variance"][name], ".2f"), "%")
     add_line(summary, "dust beats the noise control", "yes" if shap_pc1["dust_beats_noise"] else "no")
-    add_line(summary, "PC1 model CV R^2", fmt(shap_pc1["cv_r2"]))
+    add_line(summary, "PC1 model CV R^2 (default / tuned)", f"{fmt(pc1_default_r2, '.4f')} / {fmt(shap_pc1['cv_r2'], '.4f')}")
+    add_line(summary, "SHAP additivity max error", fmt(shap_pc1["additivity_max_error"], ".1e"))
 add_line(summary, "null test: dust-free angle (95%)", f"{fmt(null['p2_5_p97_5_deg'][0])} - {fmt(null['p2_5_p97_5_deg'][1])}", "deg")
 add_line(summary, "  null runs at or below observed", fmt(100 * null["frac_at_or_below_observed"], ".1f"), "%")
 add_line(summary, "temperature vs reddening, Gaia only", fmt(degen["gaia_only"]["median_deg"], ".1f"), "deg")
@@ -1764,6 +1933,8 @@ else:
              if np.isfinite(val["detection_limit"]) else f"> {max(inject_rms):.2f}", "mag rms")
     add_line(summary, "mined members rho(PC1, Teff / dust)",
              f"{fmt(val['mined']['rho_teff'], '+.3f')} / {fmt(val['mined']['rho_dust'], '+.3f')}")
+    add_line(summary, "forest members rho(PC1, Teff / dust)",
+             f"{fmt(val['forest']['rho_teff'], '+.3f')} / {fmt(val['forest']['rho_dust'], '+.3f')}")
 
 add_heading(summary, "Notes")
 summary.append("  * Dust-map values are in the map's own units; correlations and SHAP shares do not depend on them.")
@@ -1771,6 +1942,7 @@ summary.append("  * The Gaia law is clipped at (BP-RP)0 = 2.5; redder members us
 summary.append("  * The differential analysis uses an empirical (LOWESS) sequence, so isochrone mismatch for")
 summary.append("    the Pleiades' young K/M dwarfs does not enter; the uniform A0 is measured by the SVD instead.")
 summary.append("  * SHAP values are interpreted only for models with cross-validated R^2 >= %.2f." % shap_min_r2)
+summary.append("  * Brandner's list leaves out binaries, so some membership 'false positives' are real members.")
 
 (out_dir / "summary.txt").write_text("\n".join(summary) + "\n", encoding="utf-8")
 print('')
